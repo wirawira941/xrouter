@@ -88,6 +88,34 @@ Push ke `main` → CI build ulang → di Termux tinggal jalankan lagi
 `install-termux.sh` (data di `~/.xrouter` tidak disentuh), lalu
 `sv restart xrouter`.
 
+## Migrasi konfigurasi dari 9router
+
+X Router adalah fork 9router, dan schema DB-nya **superset** + punya auto-upgrade,
+jadi data 9router bisa dipindah langsung:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wirawira941/xrouter/main/migrate-from-9router.sh -o m.sh
+bash m.sh --dry-run     # lihat jumlah data sumber vs target
+bash m.sh               # migrasi sesungguhnya
+```
+
+Yang dipindah dari `~/.9router` → `~/.xrouter`:
+`db/data.sqlite` (provider connections, API keys, combos, provider nodes, proxy
+pools, settings, usage/riwayat, kv) + `jwt-secret`, `machine-id`, `api-key-secret`,
+`auth/cli-secret`.
+
+Aman karena:
+- Validasi API key = lookup string langsung di tabel `apiKeys` → key lama tetap valid.
+- Token koneksi dienkripsi dengan kunci turunan `machineIdSync()` (sama di perangkat
+  ini) + salt tetap → tetap bisa didekripsi.
+- Saat boot, xrouter membuat **backup pre-schema** lalu menjalankan migrasi versi +
+  auto-sync schema (`CREATE TABLE`/`ALTER TABLE ADD COLUMN`).
+- DB 9router dibaca read-only; 9router yang sedang jalan (port 20128) tidak terganggu.
+
+Setelah migrasi, DB adalah **salinan snapshot**: perubahan di 9router tidak otomatis
+masuk ke xrouter (dan sebaliknya). Rollback: hentikan service, pulihkan file dari
+`~/.xrouter/db/backups/pre-9router-<timestamp>/`.
+
 ## Catatan
 
 * Artifact build Ubuntu aman dijalankan di arm64 karena isinya JS; hanya modul
