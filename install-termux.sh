@@ -143,11 +143,11 @@ mkdir -p "$HOME/.xrouter"
 # --- service runit (termux-services) -----------------------------------------
 if [ "$DO_SERVICE" = true ]; then
   if command -v sv >/dev/null 2>&1 && [ -d "$PREFIX/var/service" ]; then
-    SVDIR="$PREFIX/var/service/xrouter"
+    XROUTER_SVDIR="$PREFIX/var/service/xrouter"
     echo -e "${CYAN}→ memasang service 'xrouter'${NC}"
-    mkdir -p "$SVDIR/log"
+    mkdir -p "$XROUTER_SVDIR/log"
 
-    cat > "$SVDIR/run" <<RUN
+    cat > "$XROUTER_SVDIR/run" <<RUN
 #!/data/data/com.termux/files/usr/bin/sh
 # X Router (runit). Dashboard: http://127.0.0.1:${PORT}/dashboard
 # Kelola: sv up|down|restart|status xrouter
@@ -159,13 +159,13 @@ export PORT="\${XROUTER_PORT:-${PORT}}"
 exec node --expose-gc --max-old-space-size=512 custom-server.js --port "\$PORT"
 RUN
 
-    cat > "$SVDIR/log/run" <<'RUNLOG'
+    cat > "$XROUTER_SVDIR/log/run" <<'RUNLOG'
 #!/data/data/com.termux/files/usr/bin/sh
 mkdir -p "$HOME/logs/sv/xrouter"
 exec svlogd -tt "$HOME/logs/sv/xrouter"
 RUNLOG
 
-    chmod +x "$SVDIR/run" "$SVDIR/log/run"
+    chmod +x "$XROUTER_SVDIR/run" "$XROUTER_SVDIR/log/run"
     [ "$DO_START" = true ] && { sv up xrouter 2>/dev/null || true; sleep 2; sv status xrouter 2>&1 | head -2 || true; }
   else
     echo -e "${YELLOW}lewati service: termux-services/runit belum ada (pkg install termux-services)${NC}"

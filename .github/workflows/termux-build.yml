@@ -38,35 +38,44 @@ jobs:
           NEXT_TELEMETRY_DISABLED: '1'
         run: npm run build
 
+      - name: Prune dev dependencies (runtime only)
+        run: npm prune --omit=dev
+
       - name: Assemble runtime bundle
         run: |
           set -euo pipefail
+          # SWC / wasm compiler is build-only; useless (and arch-specific) at runtime.
+          rm -rf node_modules/@next/swc-* node_modules/next/wasm node_modules/next/next-swc-fallback || true
+          rm -rf node_modules/@img/sharp-linux-* node_modules/@img/sharp-libvips-linux-* || true
+
           rm -rf dist
           mkdir -p dist
-          # 1) standalone output (server.js + traced node_modules + .next)
+          # 1) standalone output (server.js + .next)
           cp -a .next/standalone/. dist/
-          # 2) static + public (idempotent; postbuild already copies them)
+          # 2) full pruned production node_modules. custom-server.js imports the
+          #    auth guard from raw src/*, whose dependency chain is NOT part of
+          #    Next's server bundle (e.g. jose), so the traced subset is not enough.
+          rm -rf dist/node_modules
+          cp -a node_modules dist/node_modules
+          # 3) static + public (merge into existing dirs — note the trailing /. )
           mkdir -p dist/.next
-          [ -d .next/static ] && cp -a .next/static dist/.next/static
-          [ -d public ] && cp -a public dist/public
-          # 3) files custom-server.js needs at runtime (auth guard, shims)
+          [ -d .next/static ] && cp -a .next/static/. dist/.next/static/
+          [ -d public ] && cp -a public/. dist/public/
+          # 4) files custom-server.js needs at runtime (auth guard, shims)
           cp -a custom-server.js dist/
-          cp -a scripts dist/scripts
-          cp -a src dist/src
-          cp -a open-sse dist/open-sse
-          # 4) packages the standalone trace can omit (mirror upstream Dockerfile)
-          mkdir -p dist/node_modules
-          for p in node-forge next sql.js node-machine-id uuid undici confbox; do
-            if [ -d "node_modules/$p" ]; then cp -a "node_modules/$p" "dist/node_modules/$p"; fi
-          done
-          # 5) drop glibc/arch-specific optional binaries — useless on Android bionic
-          rm -rf dist/node_modules/@img || true
-          # 6) version marker + tarball
+          mkdir -p dist/scripts dist/src dist/open-sse
+          cp -a scripts/. dist/scripts/
+          cp -a src/. dist/src/
+          cp -a open-sse/. dist/open-sse/
+          # 5) version marker + tarball
           printf 'commit=%s\nbuilt=%s\nnode=%s\n' "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(node -v)" > dist/BUILD_INFO.txt
           tar czf xrouter-native.tar.gz -C dist .
           sha256sum xrouter-native.tar.gz > xrouter-native.tar.gz.sha256
-          du -sh dist
+          du -sh dist dist/node_modules
           ls -lh xrouter-native.tar.gz
+
+      - name: Verify bundle can load auth guard
+        run: node scripts/verify-termux-bundle.mjs dist
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
