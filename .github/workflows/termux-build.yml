@@ -1,0 +1,94 @@
+name: Build native bundle (Termux)
+
+# Build X Router dengan SWC native di runner GitHub (bukan wasm), lalu rakit
+# layout runtime yang sama seperti Dockerfile upstream menjadi satu tarball.
+# Hasilnya dijalankan apa adanya di Termux/Android: SWC hanya dibutuhkan saat
+# build, jadi tidak perlu binary native apa pun di HP.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: termux-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies (skip native lifecycle scripts)
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Build Next.js (native SWC)
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npm run build
+
+      - name: Assemble runtime bundle
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          # 1) standalone output (server.js + traced node_modules + .next)
+          cp -a .next/standalone/. dist/
+          # 2) static + public (idempotent; postbuild already copies them)
+          mkdir -p dist/.next
+          [ -d .next/static ] && cp -a .next/static dist/.next/static
+          [ -d public ] && cp -a public dist/public
+          # 3) files custom-server.js needs at runtime (auth guard, shims)
+          cp -a custom-server.js dist/
+          cp -a scripts dist/scripts
+          cp -a src dist/src
+          cp -a open-sse dist/open-sse
+          # 4) packages the standalone trace can omit (mirror upstream Dockerfile)
+          mkdir -p dist/node_modules
+          for p in node-forge next sql.js node-machine-id uuid undici confbox; do
+            if [ -d "node_modules/$p" ]; then cp -a "node_modules/$p" "dist/node_modules/$p"; fi
+          done
+          # 5) drop glibc/arch-specific optional binaries — useless on Android bionic
+          rm -rf dist/node_modules/@img || true
+          # 6) version marker + tarball
+          printf 'commit=%s\nbuilt=%s\nnode=%s\n' "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(node -v)" > dist/BUILD_INFO.txt
+          tar czf xrouter-native.tar.gz -C dist .
+          sha256sum xrouter-native.tar.gz > xrouter-native.tar.gz.sha256
+          du -sh dist
+          ls -lh xrouter-native.tar.gz
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xrouter-native
+          path: |
+            xrouter-native.tar.gz
+            xrouter-native.tar.gz.sha256
+          retention-days: 14
+
+      - name: Publish rolling release (easy public download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="termux-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" xrouter-native.tar.gz xrouter-native.tar.gz.sha256 --clobber
+          else
+            gh release create "$TAG" \
+              xrouter-native.tar.gz xrouter-native.tar.gz.sha256 \
+              --prerelease \
+              --title "Termux native build (latest)" \
+              --notes "Rolling build from ${GITHUB_SHA}. Built on ubuntu-latest with native SWC. Extract and run on Termux: https://github.com/${GITHUB_REPOSITORY}/blob/main/TERMUX.md"
+          fi

@@ -71,6 +71,11 @@ const proxyClientMaxBodySize = process.env.NINEROUTER_PROXY_CLIENT_MAX_BODY_SIZE
 
 const externalPkgs = ["better-sqlite3", "sql.js", "node:sqlite", "bun:sqlite", "open", "wreq-js"];
 
+// Termux/Android: forked child processes (the default for Next's build workers)
+// fail with `write EPIPE` on bionic, while worker_threads work fine. Force the
+// thread-based worker pool on Android only, leaving other platforms untouched.
+const isAndroid = process.platform === "android";
+
 // The tracing keys and `serverComponentsExternalPackages` have different homes
 // depending on the installed framework major: Next 14 keeps them under
 // `experimental`, Next 15/16 moved them to the top level and renamed the
@@ -143,6 +148,9 @@ const nextConfig = {
   productionBrowserSourceMaps: false,
   env: stampBuild(),
   experimental: {
+    // Termux/Android: run build workers as worker_threads, not forked children
+    // (see `isAndroid` above). No-op on other platforms.
+    ...(isAndroid ? { workerThreads: true } : {}),
     // Next 14 spells this key `experimental.serverComponentsExternalPackages`;
     // Next 15 moved it to the top level as `serverExternalPackages` (declared
     // above), and Next 16 rejects the old spelling outright — even `undefined`
