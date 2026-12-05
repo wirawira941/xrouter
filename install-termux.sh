@@ -48,12 +48,13 @@ while [[ "$#" -gt 0 ]]; do
   shift
 done
 
+# Termux: buang LD_LIBRARY_PATH yang bisa menimpa libc++ sistem (bikin node gagal).
+# Harus dilakukan SEBELUM memanggil node, kalau tidak cek versi ikut gagal.
+unset LD_LIBRARY_PATH
+
 command -v node >/dev/null 2>&1 || die "node tidak ada. Jalankan: pkg install nodejs"
 command -v tar  >/dev/null 2>&1 || die "tar tidak ada."
 [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ] || die "butuh Node >= 22 (node:sqlite)"
-
-# Termux: buang LD_LIBRARY_PATH yang bisa menimpa libc++ sistem (bikin node gagal).
-unset LD_LIBRARY_PATH
 
 gh_token() {
   [ -n "${GH_TOKEN:-}" ] && { echo "$GH_TOKEN"; return; }
