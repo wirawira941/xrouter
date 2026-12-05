@@ -410,9 +410,12 @@ export default function ProviderDetailPage() {
         setProviderNode(data.node);
         await fetchConnections();
         setShowEditNodeModal(false);
+        return { ok: true };
       }
+      return { error: data.error || "Failed to update provider node." };
     } catch (error) {
       console.log("Error updating provider node:", error);
+      return { error: "Unable to update the provider node. Please try again." };
     }
   };
 
@@ -1270,7 +1273,9 @@ export default function ProviderDetailPage() {
         {/* Custom models first */}
         {customModelRows.map((model) => {
           const liveModel = suggestedModels.find((s) => s.id === model.id);
-          const isFree = liveModel !== undefined ? liveModel.isFree : false;
+          const isFree = liveModel !== undefined
+            ? liveModel.isFree
+            : (isFreeNoAuth || model.id.toLowerCase().endsWith("-free") || model.id.toLowerCase().includes("free"));
           return (
             <ModelRow
               key={`${model.source}-${model.fullModel}`}
@@ -1307,7 +1312,7 @@ export default function ProviderDetailPage() {
           const liveModel = suggestedModels.find((s) => s.id === model.id);
           const isFree = liveModel !== undefined
             ? liveModel.isFree
-            : (!suggestedModelsError && suggestedModels.length > 0 ? false : model.isFree);
+            : (model.isFree || isFreeNoAuth || model.id.toLowerCase().endsWith("-free"));
           return (
             <ModelRow
               key={model.id}
@@ -1519,11 +1524,11 @@ export default function ProviderDetailPage() {
             }}
           >
             {/custom-openai/i.test(getHeaderIconPath()) ? (
-              <CustomCompatibleIcon variant="openai" size={48} className="rounded-lg" />
+              <CustomCompatibleIcon variant="openai" size={34} />
             ) : /custom-anthropic/i.test(getHeaderIconPath()) ? (
-              <CustomCompatibleIcon variant="anthropic" size={48} className="rounded-lg" />
+              <CustomCompatibleIcon variant="anthropic" size={34} />
             ) : /custom-moonshot/i.test(getHeaderIconPath()) ? (
-              <CustomCompatibleIcon variant="moonshot" size={48} className="rounded-lg" />
+              <CustomCompatibleIcon variant="moonshot" size={34} />
             ) : headerImgError || !getHeaderIconPath() ? (
               <span className="text-sm font-bold text-primary">
                 {providerInfo.textIcon || providerInfo.id.slice(0, 2).toUpperCase()}
@@ -1534,7 +1539,7 @@ export default function ProviderDetailPage() {
                 alt={providerInfo.name}
                 width={48}
                 height={48}
-                className="max-h-12 max-w-12 rounded-lg object-contain"
+                className={`max-h-12 max-w-12 rounded-lg object-contain ${/kilo-free/i.test(getHeaderIconPath() || "") ? "p-1.5 dark:invert" : ""}`.trim()}
                 sizes="48px"
                 onError={() => {
                   markProviderIconMissing(providerInfo.id);

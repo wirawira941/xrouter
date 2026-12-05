@@ -8,6 +8,8 @@ import { resolveAgyTransport } from "open-sse/executors/agyCliExecutor.js";
 import { getAffinityConnectionId, setAffinityConnection, touchAffinity, clearAffinity, hydrateAffinity } from "./conversationAffinity.js";
 import { tripCircuitBreaker, isCircuitBreakerOpen, recordCircuitSuccess } from "./circuitBreaker.js";
 import { cooldownRegistry } from "./cooldownRegistry.js";
+import { createHash } from "node:crypto";
+import { callerFingerprint, rememberServed, servedForThread } from "./callerSticky.js";
 
 export { apiKeyGateFailure, shouldLogAuthFailure } from "./keyGate.js";
 import * as log from "../utils/logger.js";
@@ -57,6 +59,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
   // the first call) keeps the first request after a restart on its own account instead
   // of missing the pin and getting a 403.
   await hydrateAffinity();
+
+  // A continuation carries assistant turns; a first turn does not.
+  const _body = options?.body || {};
+  const _turnCount = Array.isArray(_body.messages) ? _body.messages.length
+    : Array.isArray(_body.input) ? _body.input.length : 0;
+  const callerKey = callerFingerprint(options?.apiKey);
+  const isContinuation = _turnCount >= 3;
 
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
@@ -182,6 +191,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
             connectionNoProxy: resolvedProxy.connectionNoProxy,
             connectionProxyPoolId: resolvedProxy.proxyPoolId || pickedId || null,
             vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
+            strictProxy: resolvedProxy.strictProxy === true || providerId === "kilo-free",
             },
             };
     }
@@ -334,6 +344,26 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     }
 
+    if (!connection && callerKey && isContinuation && resolveProviderId(providerId) === "freepi") {
+      const prevId = servedForThread(callerKey, body);
+      const prev = prevId ? availableConnections.find((c) => c.id === prevId) : null;
+      if (prev) {
+        connection = prev;
+        log.info("AUTH", `${provider} | continuation with no pin → keeping ${connection.id?.slice(0, 8)} (history rewritten?)`);
+        try {
+          const { reserveFreePiSlot } = await import("open-sse/executors/freepi.js");
+          reserveFreePiSlot(connection.accessToken || connection.apiKey || "");
+        } catch (_) {}
+        touchConnection(connection);
+        // The key that just missed gets pinned to the account that was already serving
+        // this thread, so the guess above happens once per rewrite, not once per turn.
+        if (conversationKey) {
+          setAffinityConnection(providerId, conversationKey, connection.id);
+          touchAffinity(providerId, conversationKey, connection.id);
+        }
+      }
+    }
+
     if (connection) {
       // skip strategy
     } else if (resolveProviderId(providerId) === "freepi" && (strategy === "least-loaded" || strategy === "round-robin" || availableConnections.length > 1)) {
@@ -439,6 +469,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       } catch (err) {
         log.warn("AUTH", `${provider} | proxy rotation resolution failed: ${err.message}`);
       }
+    }
+
+    if (connection && callerKey && resolveProviderId(providerId) === "freepi") {
+      rememberServed(callerKey, connection.id, body);
     }
 
     const resolvedProxy = await resolveConnectionProxyConfig(connectionSpecificData);
@@ -553,7 +587,12 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
-  const lockUpdate = buildModelLockUpdate(githubResetAtMs ? null : model, cooldownMs);
+  // Billing exhaustion (402) is account-wide, not model-scoped: lock EVERY
+  // model on the connection (modelLock___all) so rotation cannot serve the same
+  // credential under a different model name. First successful call still clears
+  // the account-wide lock via clearAccountError.
+  const isAccountWideBilling = status === 402;
+  const lockUpdate = buildModelLockUpdate(githubResetAtMs || isAccountWideBilling ? null : model, cooldownMs);
   const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
   const settings = await getSettings();
 

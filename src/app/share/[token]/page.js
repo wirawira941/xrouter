@@ -76,26 +76,31 @@ function percentiles(values) {
 
 async function collect(db, keyRow) {
   const keyValue = keyRow?.key || "";
+  const resetMs = keyRow?.lastResetAt ? new Date(keyRow.lastResetAt).getTime() : NaN;
+  const resetAt = Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null;
   const one = (sql, args) => db.get(sql, args) || {};
-  const scope = `FROM usageHistory WHERE apiKey = ?`;
+  const scope = resetAt
+    ? `FROM usageHistory WHERE apiKey = ? AND timestamp >= ?`
+    : `FROM usageHistory WHERE apiKey = ?`;
+  const scopeArgs = resetAt ? [keyValue, resetAt] : [keyValue];
 
   const total = one(
     `SELECT COUNT(*) AS requests, COALESCE(SUM(promptTokens),0) AS input, COALESCE(SUM(completionTokens),0) AS output,
             COALESCE(SUM(cost),0) AS cost ${scope}`,
-    [keyValue]
+    scopeArgs
   );
   const today = one(
     `SELECT COUNT(*) AS requests, COALESCE(SUM(promptTokens),0) AS input, COALESCE(SUM(completionTokens),0) AS output
      ${scope} AND timestamp >= ?`,
-    [keyValue, dayStartIso()]
+    [...scopeArgs, dayStartIso()]
   );
   const month = one(
     `SELECT COUNT(*) AS requests, COALESCE(SUM(promptTokens),0) AS input, COALESCE(SUM(completionTokens),0) AS output
      ${scope} AND timestamp >= ?`,
-    [keyValue, monthStartIso()]
+    [...scopeArgs, monthStartIso()]
   );
 
-  const statusRows = db.all(`SELECT status, COUNT(*) AS n ${scope} GROUP BY status`, [keyValue]) || [];
+  const statusRows = db.all(`SELECT status, COUNT(*) AS n ${scope} GROUP BY status`, scopeArgs) || [];
   const statuses = new Map(statusRows.map((r) => [String(r.status || "unknown"), Number(r.n) || 0]));
   const failed = Array.from(statuses.entries())
     .filter(([s]) => !["ok", "success", "200"].includes(s.toLowerCase()))
@@ -104,7 +109,7 @@ async function collect(db, keyRow) {
   const dayRows = db.all(
     `SELECT substr(timestamp,1,10) AS day, COUNT(*) AS n, COALESCE(SUM(promptTokens+completionTokens),0) AS tokens
      ${scope} GROUP BY day`,
-    [keyValue]
+    scopeArgs
   ) || [];
   const byDay = new Map(dayRows.map((r) => [r.day, { requests: Number(r.n) || 0, tokens: Number(r.tokens) || 0 }]));
   const days = lastDays(DAYS_SHOWN).map((day) => ({ day, ...(byDay.get(day) || { requests: 0, tokens: 0 }) }));
@@ -112,13 +117,13 @@ async function collect(db, keyRow) {
   const models = (db.all(
     `SELECT model, COUNT(*) AS n, COALESCE(SUM(promptTokens+completionTokens),0) AS tokens
      ${scope} GROUP BY model ORDER BY n DESC LIMIT 6`,
-    [keyValue]
+    scopeArgs
   ) || []).map((r) => ({ model: String(r.model || "unknown"), requests: Number(r.n) || 0, tokens: Number(r.tokens) || 0 }));
 
   const recent = (db.all(
     `SELECT timestamp, model, promptTokens, completionTokens, cost, status
      ${scope} ORDER BY timestamp DESC LIMIT 8`,
-    [keyValue]
+    scopeArgs
   ) || []).map((r) => ({
     timestamp: r.timestamp,
     model: String(r.model || "—"),
@@ -131,10 +136,13 @@ async function collect(db, keyRow) {
   let latency = { ttft: null, total: null };
   const masked = keyValue.length > 10 ? `${keyValue.slice(0, 6)}...${keyValue.slice(-4)}` : "";
   if (masked) {
-    const detail = (db.all(
-      `SELECT data FROM requestDetails WHERE data LIKE ? ORDER BY timestamp DESC LIMIT ?`,
-      [`%${masked}%`, LATENCY_SAMPLE]
-    ) || []);
+    const detailSql = resetAt
+      ? `SELECT data FROM requestDetails WHERE data LIKE ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT ?`
+      : `SELECT data FROM requestDetails WHERE data LIKE ? ORDER BY timestamp DESC LIMIT ?`;
+    const detailArgs = resetAt
+      ? [`%${masked}%`, resetAt, LATENCY_SAMPLE]
+      : [`%${masked}%`, LATENCY_SAMPLE];
+    const detail = db.all(detailSql, detailArgs) || [];
     const ttft = [];
     const totals = [];
     for (const row of detail) {
@@ -179,7 +187,7 @@ function Plate({ label, value, unit, footnote, tone = "main", className = "" }) 
   }[tone];
 
   return (
-    <div className={`relative overflow-hidden rounded-[6px] border border-border bg-surface ${className}`}>
+    <div className={`relative overflow-hidden rounded-md border border-border bg-surface ${className}`}>
       <span className="absolute inset-y-0 left-0 w-[2px] bg-primary/70" aria-hidden="true" />
       <div className="flex items-baseline justify-between gap-2 border-b border-border py-2 pl-[18px] pr-4">
         <span className="text-[11px] uppercase tracking-[0.08em] text-text-muted">{label}</span>
@@ -195,7 +203,7 @@ function Plate({ label, value, unit, footnote, tone = "main", className = "" }) 
 
 function Section({ title, note, children, className = "" }) {
   return (
-    <section className={`overflow-hidden rounded-[6px] border border-border bg-surface ${className}`}>
+    <section className={`overflow-hidden rounded-md border border-border bg-surface ${className}`}>
       <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border px-[18px] py-2">
         <span className="text-[11px] uppercase tracking-[0.08em] text-text-muted">{title}</span>
         {note ? <span className="text-[10px] text-text-muted/70">{note}</span> : null}
@@ -209,7 +217,7 @@ function Wordmark() {
   return (
     <div className="flex items-center gap-2">
       <span
-        className="grid size-7 place-items-center rounded-[5px] bg-primary text-[13px] font-bold text-white"
+        className="grid size-7 place-items-center rounded-sm bg-primary text-[13px] font-bold text-white"
         aria-hidden="true"
       >
         X
@@ -332,6 +340,52 @@ function ModelBars({ models }) {
   );
 }
 
+/** Token quota meter against configured key limit. */
+function QuotaMeter({ keyRow }) {
+  const tokenLimit = Number(keyRow?.tokenLimit) || 0;
+  const usedTokens = Number(keyRow?.usedTokens) || 0;
+  const rpmLimit = Number(keyRow?.rpmLimit) || 0;
+  const tpmLimit = Number(keyRow?.tpmLimit) || 0;
+  const resetInterval = keyRow?.resetInterval && keyRow.resetInterval !== "never" ? keyRow.resetInterval : null;
+
+  const hasLimit = tokenLimit > 0;
+  const remaining = hasLimit ? Math.max(0, tokenLimit - usedTokens) : null;
+  const pct = hasLimit ? Math.min(100, (usedTokens / tokenLimit) * 100) : 0;
+  const barTone = pct >= 95 ? "bg-danger" : pct >= 80 ? "bg-primary" : "bg-primary/75";
+
+  return (
+    <div className="pt-0.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="text-sm font-semibold tabular-nums text-text-main">
+          {compact(usedTokens)}{" "}
+          <span className="font-normal text-text-muted">
+            {hasLimit ? `/ ${compact(tokenLimit)} tokens` : "tokens used · unlimited"}
+          </span>
+        </div>
+        {hasLimit ? (
+          <div className="text-[11px] tabular-nums text-text-muted">
+            {compact(remaining)} remaining
+          </div>
+        ) : null}
+      </div>
+
+      {hasLimit ? (
+        <div className="mt-2 h-[6px] w-full overflow-hidden rounded-full bg-surface-3">
+          <div className={`h-full rounded-full ${barTone}`} style={{ width: `${pct}%` }} />
+        </div>
+      ) : null}
+
+      <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] tabular-nums text-text-muted">
+        <span>used {fmt(usedTokens)}</span>
+        <span>limit {hasLimit ? fmt(tokenLimit) : "unlimited"}</span>
+        {resetInterval ? <span>reset {resetInterval}</span> : null}
+        {rpmLimit > 0 ? <span>rpm {fmt(rpmLimit)}</span> : null}
+        {tpmLimit > 0 ? <span>tpm {compact(tpmLimit)}</span> : null}
+      </div>
+    </div>
+  );
+}
+
 /** success/failed split as one segmented bar. */
 function StatusSplit({ statuses, total }) {
   if (!total) return <div className="text-[11px] text-text-muted">no traffic recorded</div>;
@@ -354,12 +408,12 @@ function StatusSplit({ statuses, total }) {
       </div>
       <div className="mt-3 grid grid-cols-2 gap-3 text-[11px]">
         <div className="flex items-center gap-2">
-          <span className="size-2 rounded-[2px] bg-success" aria-hidden="true" />
+          <span className="size-2 rounded-xs bg-success" aria-hidden="true" />
           <span className="text-text-muted">succeeded</span>
           <span className="ml-auto tabular-nums text-text-main">{fmt(values.ok)}</span>
         </div>
         <div className="flex items-center gap-2">
-          <span className="size-2 rounded-[2px] bg-danger" aria-hidden="true" />
+          <span className="size-2 rounded-xs bg-danger" aria-hidden="true" />
           <span className="text-text-muted">failed</span>
           <span className="ml-auto tabular-nums text-text-main">{fmt(values.failed)}</span>
         </div>
@@ -387,30 +441,53 @@ function stamp(iso) {
 
 /* ---------------------------------------------------------------------- page */
 
+function UnavailableState({ title, message }) {
+  return (
+    <main className="min-h-screen bg-bg text-text-main">
+      <div className="mx-auto w-full max-w-[980px] px-5 py-10">
+        <Wordmark />
+        <div className="relative mt-8 overflow-hidden rounded-md border border-border bg-surface">
+          <span className="absolute inset-y-0 left-0 w-[2px] bg-danger/70" aria-hidden="true" />
+          <div className="border-b border-border px-[18px] py-2">
+            <span className="text-[11px] uppercase tracking-[0.08em] text-text-muted">{title}</span>
+          </div>
+          <p className="px-[18px] py-4 text-sm text-text-muted">{message}</p>
+        </div>
+      </div>
+    </main>
+  );
+}
+
 export default async function SharePage({ params }) {
   const { token } = await params;
   const share = await getShareToken(token);
 
   if (!share) {
     return (
-      <main className="min-h-screen bg-bg text-text-main">
-        <div className="mx-auto w-full max-w-[980px] px-5 py-10">
-          <Wordmark />
-          <div className="relative mt-8 overflow-hidden rounded-[6px] border border-border bg-surface">
-            <span className="absolute inset-y-0 left-0 w-[2px] bg-danger/70" aria-hidden="true" />
-            <div className="border-b border-border px-[18px] py-2">
-              <span className="text-[11px] uppercase tracking-[0.08em] text-text-muted">Link unavailable</span>
-            </div>
-            <p className="px-[18px] py-4 text-sm text-text-muted">
-              This share link is unknown, expired, or has been revoked. Ask whoever issued it for a new one.
-            </p>
-          </div>
-        </div>
-      </main>
+      <UnavailableState
+        title="Link unavailable"
+        message="This share link is unknown, expired, or has been revoked. Ask whoever issued it for a new one."
+      />
     );
   }
 
   const key = await getApiKeyById(share.apiKeyId).catch(() => null);
+  if (!key) {
+    return (
+      <UnavailableState
+        title="Link unavailable"
+        message="This share link is unknown, expired, or has been revoked. Ask whoever issued it for a new one."
+      />
+    );
+  }
+  if (!key.isActive) {
+    return (
+      <UnavailableState
+        title="Apikey is disabled"
+        message="This API key has been disabled by its owner. Ask whoever issued it to re-enable it."
+      />
+    );
+  }
   const db = await getAdapter();
   const s = await collect(db, key);
   await touchShareToken(token);
@@ -468,6 +545,18 @@ export default async function SharePage({ params }) {
             footnote={`${fmt(s.errorCount)} failed`}
           />
         </section>
+
+        <Section
+          title="Token quota"
+          note={
+            Number(key?.tokenLimit) > 0
+              ? `${Math.min(100, ((Number(key?.usedTokens) || 0) / Number(key.tokenLimit)) * 100).toFixed(1)}% used`
+              : "unlimited"
+          }
+          className="mt-3"
+        >
+          <QuotaMeter keyRow={key} />
+        </Section>
 
         <section className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
           <Plate

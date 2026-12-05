@@ -26,11 +26,17 @@ const ICON_ALIASES = {
   freepi: "freepi.svg",
   fp: "freepi.svg",
   "free-pi": "freepi.svg",
+  "kilo-free": "kilo-free.svg",
+  kf: "kilo-free.svg",
+  "kilocode-free": "kilo-free.svg",
   jetbrains: "jetbrains.svg",
   jb: "jetbrains.svg",
   junie: "jetbrains.svg",
   venice: "venice",
   "venice-ai": "venice",
+  gptme: "openai",
+  gm: "openai",
+  "gpt-me": "openai",
 };
 
 const TYPE_PREFIX_ALIASES = {

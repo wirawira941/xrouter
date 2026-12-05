@@ -55,6 +55,12 @@ export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
 const COOLDOWN = {
   long: 2 * 60 * 1000,
   short: 5 * 1000,
+  // Billing exhaustion (402) is account-wide and does not self-heal within
+  // minutes; holding the key in rotation for only the 2-minute long cooldown
+  // meant the router kept re-picking exhausted accounts. Lock it out for a
+  // full day instead. A successful call (credit restored) still clears the
+  // state immediately via clearAccountError.
+  billing: 24 * 60 * 60 * 1000,
 };
 
 /**
@@ -86,6 +92,11 @@ export const ERROR_RULES = [
   // (the owner is found by elimination) without cooling anything down.
   { provider: "freepi", text: "belongs to another free-pi account", cooldownMs: 0, lock: false, retryOther: true },
   { provider: "freepi", text: "model_requires_credits", cooldownMs: 0, lock: false },
+  // This free-pi account has no vision. The 403 is about the shape of THIS request,
+  // not the health of the token: locking the (single) account turned one image in a
+  // prompt into a two-minute outage for the whole model. Fail the request, keep the
+  // account. Image parts are stripped before the call in executors/freepi.js.
+  { provider: "freepi", text: "image_input_not_allowed", cooldownMs: 0, lock: false },
   // Our own admission control. A full queue or an expired wait says nothing about
   // the account: locking it here turned a client-side backpressure signal into a
   // 503 "provider down" plus a 2s cooldown on a perfectly healthy token. Rotate to
@@ -119,7 +130,7 @@ export const ERROR_RULES = [
 
   // --- Status-based rules (fallback when text doesn't match) ---
   { status: 401, cooldownMs: COOLDOWN.long },
-  { status: 402, cooldownMs: COOLDOWN.long },
+  { status: 402, cooldownMs: COOLDOWN.billing },
   { status: 403, cooldownMs: COOLDOWN.long },
   { status: 404, cooldownMs: COOLDOWN.long },
   { status: 429, backoff: true },
