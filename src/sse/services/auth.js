@@ -2,6 +2,7 @@ import { getProviderConnections, validateApiKey, updateProviderConnection, getSe
 import { resolveConnectionProxyConfig, pickProxyPoolId, quarantineProxy, isProxyQuarantined } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS, FREE_TIER_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { resolveAgyTransport } from "open-sse/executors/agyCliExecutor.js";
@@ -10,6 +11,7 @@ import { tripCircuitBreaker, isCircuitBreakerOpen, recordCircuitSuccess } from "
 import { cooldownRegistry } from "./cooldownRegistry.js";
 import { createHash } from "node:crypto";
 import { callerFingerprint, rememberServed, servedForThread } from "./callerSticky.js";
+import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
 
 export { apiKeyGateFailure, shouldLogAuthFailure } from "./keyGate.js";
 import * as log from "../utils/logger.js";
@@ -19,7 +21,16 @@ import * as log from "../utils/logger.js";
 // request (measured ~64 write syscalls/request end to end, WAL churn included).
 // One write per connection per window carries the same information.
 const TOUCH_INTERVAL_MS = Math.max(0, Number(process.env.XR_CONNECTION_TOUCH_MS ?? 5000) || 0);
-const touchedAt = new Map();
+const AUTH_SELECTION_GLOBAL_KEY = "__xrouterAuthSelectionState";
+const authSelectionState =
+  globalThis[AUTH_SELECTION_GLOBAL_KEY] && typeof globalThis[AUTH_SELECTION_GLOBAL_KEY] === "object"
+    ? globalThis[AUTH_SELECTION_GLOBAL_KEY]
+    : (globalThis[AUTH_SELECTION_GLOBAL_KEY] = {
+        touchedAt: new Map(),
+        freePiRoundRobinWarned: new Set(),
+        selectionMutex: Promise.resolve(),
+      });
+const { touchedAt, freePiRoundRobinWarned: FREE_PI_ROUND_ROBIN_WARNED } = authSelectionState;
 
 function touchConnection(connection) {
   if (!connection?.id) return;
@@ -33,10 +44,6 @@ function touchConnection(connection) {
   updateProviderConnection(connection.id, { lastUsedAt: new Date().toISOString() })
     .catch((err) => log.warn("AUTH", `lastUsedAt touch failed for ${connection.id?.slice(0, 8)}: ${err.message}`));
 }
-const FREE_PI_ROUND_ROBIN_WARNED = new Set();
-
-// Mutex to prevent race conditions during account selection
-let selectionMutex = Promise.resolve();
 
 const GITHUB_MONTHLY_USAGE_LIMIT = "you've reached your additional usage limit for your plan";
 
@@ -55,6 +62,19 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
+  const providerId = resolveProviderId(provider);
+  if (!credentials?.allRateLimited || providerId !== "codex") return credentials;
+
+  // A Codex usage limit can be reset outside 9router (for example a reset
+  // credit consumed in the Codex app). The model lock only stores the old
+  // resets_at, so ask the live usage endpoint before reporting the account as
+  // still limited, then select again with the recovered connections.
+  if (!await recoverCodexRateLimitLocks(providerId, model)) return credentials;
+  return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+}
+
+async function selectProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   // Pins are restored from the database at boot. Waiting here (a resolved promise after
   // the first call) keeps the first request after a restart on its own account instead
   // of missing the pin and getting a 403.
@@ -66,7 +86,6 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     : Array.isArray(_body.input) ? _body.input.length : 0;
   const callerKey = callerFingerprint(options?.apiKey);
   const isContinuation = _turnCount >= 3;
-
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
@@ -75,10 +94,10 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
   const conversationKey = options?.conversationKey || null;
   const requestedModel = options?.requestedModel || model;
   const body = options?.body || null;
-  // Acquire mutex to prevent race conditions
-  const currentMutex = selectionMutex;
+  // Acquire shared mutex to prevent race conditions across ESM and Next.js realms
+  const currentMutex = authSelectionState.selectionMutex;
   let resolveMutex;
-  selectionMutex = new Promise(resolve => { resolveMutex = resolve; });
+  authSelectionState.selectionMutex = new Promise(resolve => { resolveMutex = resolve; });
 
   try {
     await currentMutex;
@@ -224,6 +243,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Antigravity quota cache is lazy: only populated after that account returns 409/429.
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
+    const isAzureDeployment = providerId === "azure" && model;
+    const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
+      getAzureDeploymentPool(conn.providerSpecificData).includes(model));
 
     // Filter out model-locked, excluded, circuit-broken, cooldown-quarantined, and Antigravity quota-exhausted connections.
     const availableConnections = connections.filter(c => {
@@ -232,6 +254,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       if (isCircuitBreakerOpen(c.id)) return false;
       if (cooldownRegistry.isCooling(c.id)) return false;
       if (model && cooldownRegistry.isCooling(`${c.id}|${model}`)) return false;
+      if (isAzureDeployment) {
+        const data = c.providerSpecificData;
+        if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
+        if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+      }
       const enabled = c.providerSpecificData?.enabledModels;
       if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       // Antigravity: skip if live quota exhausted for this model
@@ -498,6 +525,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
         vercelRelayUrl: resolvedProxy.vercelRelayUrl || "",
       },
       connectionId: connection.id,
+      // Eligible accounts left for this request. Executors use it to tell whether an
+      // in-stream overload can still fail over to another account.
+      availableAccountCount: availableConnections.length,
       // Include current status for optimization check
       testStatus: connection.testStatus,
       lastError: connection.lastError,
@@ -568,8 +598,10 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     newBackoffLevel = 0;
   } else if (resetsAtMs && resetsAtMs > Date.now()) {
     shouldFallback = true;
-    // Antigravity quota API provides exact per-model resetAt. Do not truncate it.
-    cooldownMs = resolveProviderId(provider) === "antigravity"
+    // Antigravity quota API and Anthropic's unified 5h/7d windows provide an
+    // exact reset. Do not truncate those to the generic 30-minute cap.
+    const providerId = resolveProviderId(provider);
+    cooldownMs = providerId === "antigravity" || providerId === "claude"
       ? resetsAtMs - Date.now()
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
